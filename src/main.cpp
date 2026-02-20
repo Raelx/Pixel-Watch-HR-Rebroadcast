@@ -1,18 +1,31 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <ElegantOTA.h>
+#include <Preferences.h>
 
 // --- Buzzer ---
 #define BUZZER_PIN 3
 #define BUZZER_CHANNEL 0
 #define BUZZER_RESOLUTION 8
 
-void playTone(uint32_t frequency, uint32_t durationMs) {
+void startTone(uint32_t frequency) {
   ledcSetup(BUZZER_CHANNEL, frequency, BUZZER_RESOLUTION);
   ledcAttachPin(BUZZER_PIN, BUZZER_CHANNEL);
   ledcWrite(BUZZER_CHANNEL, 128); // 50% duty cycle
-  delay(durationMs);
+}
+
+void stopTone() {
   ledcWrite(BUZZER_CHANNEL, 0);   // silence
   ledcDetachPin(BUZZER_PIN);
+}
+
+void playTone(uint32_t frequency, uint32_t durationMs) {
+  startTone(frequency);
+  delay(durationMs);
+  stopTone();
 }
 
 void connectionBeep() {
@@ -58,7 +71,15 @@ static NimBLERemoteCharacteristic* pRadarDataChar = nullptr;
 
 // Radar State
 uint8_t currentThreatLevel = 0;
-unsigned long lastRadarBeepTime = 0;
+Preferences preferences;
+String savedRadarAddr = "";
+
+// Radar Alert State Machine
+uint8_t previousThreatLevel = 0;
+int radarAlertStep = 0; // 0: Idle, 1,3,5: Beeping, 2,4,6: Silence
+unsigned long lastRadarAlertTime = 0;
+const uint32_t RADAR_ALERT_FREQ = 2093; // C7
+const uint32_t RADAR_ALERT_DURATION = 100;
 
 // Server (Rebroadcasting to Phone/Bike Computer)
 static BLEServer* pLocalServer = nullptr;
@@ -103,11 +124,21 @@ static void radarNotifyCallback(
         return;
     }
     
-    // Process the first (closest/most critical) threat
-    // byte_1: Speed, byte_2: Distance, byte_3: Threat level in bits 6-7
-    currentThreatLevel = (pData[3] >> 6) & 0x03; 
-    
-    // Serial.printf("Radar Threat Level: %d\n", currentThreatLevel);
+    // Log details for each threat
+    Serial.printf("Radar Info: %d threats detected\n", numThreats);
+    for (int i = 0; i < numThreats; i++) {
+        int offset = 1 + (i * 3);
+        uint8_t speed = pData[offset];
+        uint8_t distance = pData[offset + 1];
+        uint8_t threat = (pData[offset + 2] >> 6) & 0x03;
+        
+        Serial.printf("  Target [%d]: Distance: %d m, Speed: %d km/h, Threat: %d\n", 
+                      i, distance, speed, threat);
+        
+        // Use the highest threat level for the buzzer
+        if (i == 0) currentThreatLevel = threat; 
+        else if (threat > currentThreatLevel) currentThreatLevel = threat;
+    }
 }
 
 class MyRadarClientCallback : public NimBLEClientCallbacks {
@@ -135,6 +166,17 @@ bool connectToRadarFunc() {
     if (!pRadarClient->connect(*pRadarAddress)) {
         Serial.println("Failed to connect to Radar");
         return false;
+    }
+
+    // Save the address if it's different from the saved one
+    String currentAddr = pRadarAddress->toString().c_str();
+    if (currentAddr != savedRadarAddr) {
+        Serial.print("Saving new radar address: ");
+        Serial.println(currentAddr);
+        preferences.begin("radar", false);
+        preferences.putString("address", currentAddr);
+        preferences.end();
+        savedRadarAddr = currentAddr;
     }
 
     NimBLERemoteService* pRemoteService = pRadarClient->getService(radarServiceUUID);
@@ -255,12 +297,18 @@ class MyAdvertisedDeviceCallbacks: public BLEAdvertisedDeviceCallbacks {
     }
 
     // Check for Garmin Radar Service
-    if (!connectedToRadar && advertisedDevice->haveServiceUUID() && advertisedDevice->isAdvertisingService(radarServiceUUID)) {
-        Serial.println("Found Garmin Varia Radar!");
-        advertisedDevice->getScan()->stop();
-        if(pRadarAddress) delete pRadarAddress;
-        pRadarAddress = new NimBLEAddress(advertisedDevice->getAddress());
-        doConnectRadar = true;
+    if (!connectedToRadar && (doConnectRadar == false)) {
+        if (pRadarAddress != nullptr && advertisedDevice->getAddress().equals(*pRadarAddress)) {
+            Serial.println("Found saved Garmin Varia Radar by address!");
+            advertisedDevice->getScan()->stop();
+            doConnectRadar = true;
+        } else if (advertisedDevice->haveServiceUUID() && advertisedDevice->isAdvertisingService(radarServiceUUID)) {
+            Serial.println("Found new Garmin Varia Radar by service!");
+            advertisedDevice->getScan()->stop();
+            if(pRadarAddress) delete pRadarAddress;
+            pRadarAddress = new NimBLEAddress(advertisedDevice->getAddress());
+            doConnectRadar = true;
+        }
     }
   }
 };
@@ -273,7 +321,18 @@ void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
   
   // 1. Initialize BLE Device with a name for our Rebroadcast
-  BLEDevice::init("Pixel-HR-Repeater");
+    BLEDevice::init("Pixel-HR-Repeater");
+
+  // Load saved radar address
+  preferences.begin("radar", true);
+  savedRadarAddr = preferences.getString("address", "");
+  preferences.end();
+  
+  if (savedRadarAddr != "") {
+      Serial.print("Loaded saved radar address: ");
+      Serial.println(savedRadarAddr);
+      pRadarAddress = new NimBLEAddress(savedRadarAddr.c_str());
+  }
 
   // --- SERVER SETUP (Rebroadcast) ---
   pLocalServer = BLEDevice::createServer();
@@ -326,6 +385,16 @@ void loop() {
   prevConnectedToWatch = connectedToWatch;
 
   // --- Radar Connection Logic ---
+  if (!connectedToRadar && pRadarAddress != nullptr && !doConnectRadar && !BLEDevice::getScan()->isScanning()) {
+      // Periodic auto-reconnect attempt if we have an address but aren't scanning/connecting
+      static uint32_t lastRadarAttempt = 0;
+      if (millis() - lastRadarAttempt > 10000) {
+          Serial.println("Attempting auto-reconnect to saved radar...");
+          doConnectRadar = true;
+          lastRadarAttempt = millis();
+      }
+  }
+
   if (doConnectRadar) {
     if (connectToRadarFunc()) {
       Serial.println("We are now connected to the Radar.");
@@ -341,16 +410,45 @@ void loop() {
     doConnect = false;
   }
 
-  // --- Non-blocking Radar Buzzer Alerts ---
-  if (connectedToRadar && currentThreatLevel > 0) {
-    unsigned long currentTime = millis();
-    unsigned long interval = (currentThreatLevel >= 2) ? BEEP_INTERVAL_FAST_MS : BEEP_INTERVAL_MS;
-    uint32_t freq = (currentThreatLevel >= 2) ? 2093 : 1760; // Higher freq for high threat
-
-    if (currentTime - lastRadarBeepTime >= interval) {
-      playTone(freq, 150);
-      lastRadarBeepTime = currentTime;
-    }
+  // --- Radar Alert State Machine (Triple Beep on 0 -> 1+) ---
+  if (connectedToRadar) {
+      // Detect transition from 0 to 1+ threats
+      if (previousThreatLevel == 0 && currentThreatLevel > 0 && radarAlertStep == 0) {
+          radarAlertStep = 1;
+          lastRadarAlertTime = millis();
+          startTone(RADAR_ALERT_FREQ);
+          Serial.println("Radar Alert: Initial detection! Starting triple beep...");
+      }
+      
+      // Manage the beep sequence (100ms on, 100ms off, 3 times)
+      if (radarAlertStep > 0 && radarAlertStep <= 6) {
+          if (millis() - lastRadarAlertTime >= RADAR_ALERT_DURATION) {
+              radarAlertStep++;
+              lastRadarAlertTime = millis();
+              
+              if (radarAlertStep % 2 != 0 && radarAlertStep <= 5) {
+                  startTone(RADAR_ALERT_FREQ); // Start next beep
+              } else {
+                  stopTone(); // Start silence
+              }
+              
+              if (radarAlertStep > 6) {
+                  radarAlertStep = 0; // Sequence finished
+                  Serial.println("Radar Alert: Sequence finished.");
+              }
+          }
+      }
+      
+      // Reset the trigger only when all clear
+      if (currentThreatLevel == 0) {
+          previousThreatLevel = 0;
+          if (radarAlertStep != 0) {
+              stopTone();
+              radarAlertStep = 0;
+          }
+      } else {
+          previousThreatLevel = currentThreatLevel;
+      }
   }
 
   // --- Consolidated Scanning ---
